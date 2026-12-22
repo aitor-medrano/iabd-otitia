@@ -1,0 +1,5 @@
+# Fin de línea LF también en Windows: los scripts y la configuración se leen
+# dentro de contenedores Linux
+* text=auto eol=lf
+*.png binary
+*.jpg binary

@@ -1,0 +1,19 @@
+# Credenciales: solo se versiona .env.example
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+
+# Datos y copias de trabajo
+*.csv
+*.bak
+*.log
+copia-influxdb/
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

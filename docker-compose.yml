@@ -1,0 +1,327 @@
+name: otitia
+
+# =====================================================================
+# OT·IT·IA · Laboratorio de telemetría para el ordenador del alumnado
+# ---------------------------------------------------------------------
+# Todos los servicios se abren en http://localhost:<puerto>.
+#
+# Perfiles:
+#   lite  → Mosquitto, Node-RED, MySQL, n8n y Grafana
+#   v2    → lite + InfluxDB 2 + Telegraf          (el habitual en clase)
+#   v3    → lite + InfluxDB 3 Core + Telegraf
+#   full  → todo, incluido WordPress
+#
+# Versiones: siempre fijas (nunca "latest") y revisadas cada trimestre.
+# Última revisión: diciembre de 2026
+# =====================================================================
+
+# Límite de tamaño de los logs, para que no llenen el disco
+x-logging: &logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ------------------------------------------------ En las dos redes
+
+  mosquitto:
+    image: eclipse-mosquitto:2.1.2-alpine
+    container_name: otitia-mosquitto
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+    environment:
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+    # El fichero de contraseñas se genera en cada arranque a partir del .env:
+    # así no hay ninguna contraseña en el repositorio.
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        rm -f /mosquitto/data/passwd
+        mosquitto_passwd -c -b /mosquitto/data/passwd "$$MQTT_USER" "$$MQTT_PASSWORD"
+        chown mosquitto:mosquitto /mosquitto/data/passwd
+        chmod 0600 /mosquitto/data/passwd
+        exec mosquitto -c /mosquitto/config/mosquitto.conf
+    networks: [ot, it]
+    mem_limit: 128m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [lite, v2, v3, full]
+
+  # La planta: simula los sensores. Empieza en las dos redes porque en la
+  # sesión 2 escribe directamente en MySQL. En la sesión 6 se le quita "it".
+  nodered:
+    image: nodered/node-red:4.1
+    container_name: otitia-nodered
+    ports:
+      - "1880:1880"
+    volumes:
+      - nodered_data:/data
+    depends_on:
+      - mosquitto
+    networks:
+      - ot
+      - it
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [lite, v2, v3, full]
+
+  # Ingesta: del bus MQTT a InfluxDB 2
+  telegraf:
+    image: telegraf:1.40
+    container_name: otitia-telegraf
+    volumes:
+      - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+    environment:
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      INFLUX_TOKEN: ${INFLUX_TOKEN}
+      INFLUXDB3_TOKEN: ${INFLUXDB3_TOKEN}
+    depends_on:
+      mosquitto:
+        condition: service_started
+      influxdb:
+        condition: service_healthy
+    networks: [ot, it]
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [v2, full]
+
+  # Ingesta: del mismo bus a InfluxDB 3 Core
+  telegraf-v3:
+    image: telegraf:1.40
+    container_name: otitia-telegraf-v3
+    volumes:
+      - ./telegraf/telegraf-v3.conf:/etc/telegraf/telegraf.conf:ro
+    environment:
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      INFLUXDB3_TOKEN: ${INFLUXDB3_TOKEN}
+    depends_on:
+      mosquitto:
+        condition: service_started
+      influxdb3-init:
+        condition: service_completed_successfully
+    networks: [ot, it]
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [v3, full]
+
+  # Orquestación: reglas, alarmas y llamadas al LLM
+  n8n:
+    image: n8nio/n8n:2.48.5
+    container_name: otitia-n8n
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    environment:
+      GENERIC_TIMEZONE: Europe/Madrid
+      # En local se entra por http: sin esto n8n rechaza la cookie de sesión
+      N8N_SECURE_COOKIE: "false"
+      # En equipos con IPv6 desactivado, n8n no arranca si no se indica
+      N8N_LISTEN_ADDRESS: 0.0.0.0
+      # Borra las ejecuciones guardadas a los 3 días
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "72"
+    depends_on:
+      mosquitto:
+        condition: service_started
+      mysql:
+        condition: service_healthy
+    networks: [ot, it]
+    mem_limit: 1g
+    restart: unless-stopped
+    logging: *logs
+    profiles: [lite, v2, v3, full]
+
+  # ---------------------------------------------- Solo en la red IT
+
+  mysql:
+    image: mysql:8.4
+    container_name: otitia-mysql
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+      - ./sql:/sql:ro
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      # Los scripts llevan tildes: el cliente debe leerlos en UTF-8
+      LANG: C.UTF-8
+    # Todo se guarda en UTC, también lo que devuelve NOW()
+    command:
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=50
+    healthcheck:
+      # Por TCP: durante la inicialización MySQL solo escucha en el socket
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks: [it]
+    mem_limit: 768m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [lite, v2, v3, full]
+
+  influxdb:
+    image: influxdb:2.9
+    container_name: otitia-influxdb
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+      - influxdb_config:/etc/influxdb2
+    environment:
+      # Solo se aplican la primera vez, con el volumen vacío
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_USER}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: otitia
+      DOCKER_INFLUXDB_INIT_BUCKET: telemetria
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_ADMIN_TOKEN}
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks: [it]
+    mem_limit: 768m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [v2, full]
+
+  influxdb3:
+    image: influxdb:3.12-core
+    container_name: otitia-influxdb3
+    ports:
+      - "8181:8181"
+    volumes:
+      - influxdb3_data:/var/lib/influxdb3
+    environment:
+      INFLUXDB3_TOKEN: ${INFLUXDB3_TOKEN}
+    # El token de administrador se fija desde el .env antes de arrancar
+    entrypoint:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf '{"token":"%s","name":"_admin"}' "$$INFLUXDB3_TOKEN" > /tmp/admin-token.json
+        exec influxdb3 serve --node-id=otitia --object-store=file \
+          --data-dir=/var/lib/influxdb3 --admin-token-file=/tmp/admin-token.json
+    networks: [it]
+    mem_limit: 1g
+    restart: unless-stopped
+    logging: *logs
+    profiles: [v3, full]
+
+  # Crea la base de datos "telemetria" (30 días) en InfluxDB 3 y termina.
+  # En Core la retención solo se puede fijar al crearla, así que debe existir
+  # antes de que Telegraf escriba el primer punto.
+  influxdb3-init:
+    image: influxdb:3.12-core
+    container_name: otitia-influxdb3-init
+    environment:
+      INFLUXDB3_TOKEN: ${INFLUXDB3_TOKEN}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        for i in $$(seq 1 60); do
+          bases=$$(influxdb3 show databases --host http://influxdb3:8181 --token "$$INFLUXDB3_TOKEN" 2>/dev/null) && break
+          sleep 1
+        done
+        case "$$bases" in *telemetria*) exit 0 ;; esac
+        exec influxdb3 create database --host http://influxdb3:8181 \
+          --token "$$INFLUXDB3_TOKEN" --retention-period 30d telemetria
+    depends_on:
+      - influxdb3
+    networks: [it]
+    restart: "no"
+    logging: *logs
+    profiles: [v3, full]
+
+  grafana:
+    image: grafana/grafana:13.3.0
+    container_name: otitia-grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Las usa grafana/provisioning/datasources/datasources.yml
+      GRAFANA_INFLUX_TOKEN: ${GRAFANA_INFLUX_TOKEN}
+      GRAFANA_MYSQL_PASSWORD: ${GRAFANA_MYSQL_PASSWORD}
+      INFLUXDB3_TOKEN: ${INFLUXDB3_TOKEN}
+    networks: [it]
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [lite, v2, v3, full]
+
+  wordpress:
+    image: wordpress:7.1-php8.4-apache
+    container_name: otitia-wordpress
+    ports:
+      - "8080:80"
+    volumes:
+      - wordpress_data:/var/www/html
+    environment:
+      WORDPRESS_DB_HOST: mysql:3306
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [it]
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: *logs
+    profiles: [full]
+
+networks:
+  ot:
+    name: otitia-ot
+  it:
+    name: otitia-it
+
+volumes:
+  mosquitto_data:
+    name: otitia-mosquitto-data
+  nodered_data:
+    name: otitia-nodered-data
+  n8n_data:
+    name: otitia-n8n-data
+  mysql_data:
+    name: otitia-mysql-data
+  influxdb_data:
+    name: otitia-influxdb-data
+  influxdb_config:
+    name: otitia-influxdb-config
+  influxdb3_data:
+    name: otitia-influxdb3-data
+  grafana_data:
+    name: otitia-grafana-data
+  wordpress_data:
+    name: otitia-wordpress-data

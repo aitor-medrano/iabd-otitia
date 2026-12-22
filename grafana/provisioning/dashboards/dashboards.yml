@@ -1,0 +1,9 @@
+apiVersion: 1
+
+# Carga al arrancar los JSON de la carpeta grafana/dashboards del repositorio
+providers:
+  - name: otitia
+    folder: OTITIA
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

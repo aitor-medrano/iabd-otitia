@@ -1,0 +1,43 @@
+apiVersion: 1
+
+# $VARIABLE la sustituye Grafana por la variable de entorno del contenedor,
+# que llega del .env. El uid es fijo para que un cuadro de mandos exportado
+# funcione al importarlo en otro ordenador.
+datasources:
+  - name: InfluxDB-v2
+    uid: influxdb-v2
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    isDefault: true
+    jsonData:
+      version: Flux
+      organization: otitia
+      defaultBucket: telemetria
+    secureJsonData:
+      token: $GRAFANA_INFLUX_TOKEN
+
+  # Solo responde con el perfil v3 arrancado
+  - name: InfluxDB-v3
+    uid: influxdb-v3
+    type: influxdb
+    access: proxy
+    url: http://influxdb3:8181
+    jsonData:
+      version: SQL
+      dbName: telemetria
+      insecureGrpc: true
+    secureJsonData:
+      token: $INFLUXDB3_TOKEN
+
+  # Solo responde después de ejecutar sql/05-grafana.sql
+  - name: MySQL
+    uid: mysql
+    type: mysql
+    url: mysql:3306
+    user: grafana
+    jsonData:
+      database: otitia
+      timezone: "+00:00"
+    secureJsonData:
+      password: $GRAFANA_MYSQL_PASSWORD
