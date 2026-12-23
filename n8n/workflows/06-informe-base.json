@@ -1,0 +1,370 @@
+{
+  "name": "06-informe",
+  "nodes": [
+    {
+      "id": "c1",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "path": "informe",
+        "authentication": "basicAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "informe-colmenas",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "r6basic",
+          "name": "Webhook del informe"
+        }
+      }
+    },
+    {
+      "id": "c2",
+      "name": "Validar parámetros",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Parámetros del webhook: rango (ISO 8601, desde Grafana) y zona opcional\nconst q = $input.first().json.query ?? {};\nconst ahora = new Date();\n\nconst hasta = q.hasta ? new Date(q.hasta) : ahora;\nconst desde = q.desde ? new Date(q.desde) : new Date(hasta.getTime() - 24 * 3600 * 1000);\nif (isNaN(desde) || isNaN(hasta) || desde >= hasta) throw new Error(\"Rango de fechas no válido\");\n\n// Como mucho 31 días: más allá, la capa oro de 15 minutos crece mucho y el informe pierde sentido\nconst MAX_MS = 31 * 24 * 3600 * 1000;\nconst desdeAjustado = hasta - desde > MAX_MS ? new Date(hasta.getTime() - MAX_MS) : desde;\n\n// La zona viene de la URL: solo se admiten nombres sencillos, para que no se pueda inyectar Flux ni SQL\nconst zona = (q.zona ?? \"\").trim();\nif (zona && zona !== \"All\" && !/^[a-z0-9_-]{1,32}$/.test(zona)) throw new Error(\"Zona no válida\");\n\nconst aSql = (d) => d.toISOString().replace(\"T\", \" \").replace(\"Z\", \"\");\nreturn [{\n  json: {\n    desde: desdeAjustado.toISOString(),\n    hasta: hasta.toISOString(),\n    desde_sql: aSql(desdeAjustado),\n    hasta_sql: aSql(hasta),\n    zona: zona && zona !== \"All\" ? zona : null,\n  },\n}];"
+      }
+    },
+    {
+      "id": "c3",
+      "name": "Consulta oro",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Resumen de la capa oro: mínimo, media y máximo de cada serie en el rango.\n// El primer y el último valor permiten saber si una serie sube o baja (por ejemplo, el peso)\nconst p = $json;\nconst filtroZona = p.zona ? `\\n  |> filter(fn: (r) => r.zona == \"${p.zona}\")` : \"\";\n\nconst flux = `from(bucket: \"telemetria_oro\")\n  |> range(start: ${p.desde}, stop: ${p.hasta})\n  |> filter(fn: (r) => r._measurement == \"sensores_15m\" and r._field == \"media\")${filtroZona}\n  |> reduce(\n      identity: {primero: 0.0, ultimo: 0.0, n: 0.0, suma: 0.0, minimo: 1000000.0, maximo: -1000000.0},\n      fn: (r, accumulator) => ({\n        primero: if accumulator.n == 0.0 then r._value else accumulator.primero,\n        ultimo: r._value,\n        n: accumulator.n + 1.0,\n        suma: accumulator.suma + r._value,\n        minimo: if r._value < accumulator.minimo then r._value else accumulator.minimo,\n        maximo: if r._value > accumulator.maximo then r._value else accumulator.maximo,\n      }),\n    )\n  |> map(fn: (r) => ({r with media: r.suma / r.n}))\n  |> keep(columns: [\"zona\", \"dispositivo\", \"magnitud\", \"primero\", \"ultimo\", \"minimo\", \"media\", \"maximo\"])\n  |> group()`;\n\nreturn [{ json: { query: flux, type: \"flux\", dialect: { header: true, annotations: [] } } }];"
+      }
+    },
+    {
+      "id": "c4",
+      "name": "InfluxDB: resumen oro",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://influxdb:8086/api/v2/query?org=otitia",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "r6influx",
+          "name": "InfluxDB (solo lectura)"
+        }
+      }
+    },
+    {
+      "id": "c5",
+      "name": "MySQL: resumen de alarmas",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT zona, dispositivo, magnitud, nivel, COUNT(*) AS veces, MAX(valor) AS valor_max\nFROM alarmas\nWHERE ts >= $1 AND ts < $2 AND nivel <> 'normal'\n  AND ($3 = 'todas' OR zona = $3)\nGROUP BY zona, dispositivo, magnitud, nivel\nORDER BY veces DESC;",
+        "options": {
+          "queryReplacement": "={{ [$('Validar parámetros').first().json.desde_sql, $('Validar parámetros').first().json.hasta_sql, $('Validar parámetros').first().json.zona ?? 'todas'] }}"
+        }
+      },
+      "alwaysOutputData": true,
+      "credentials": {
+        "mySql": {
+          "id": "r6mysql",
+          "name": "MySQL (n8n)"
+        }
+      }
+    },
+    {
+      "id": "c6",
+      "name": "Preparar petición",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// PENDIENTE (equipo): escribid las instrucciones y el cuerpo de la petición.\n// Los datos ya están preparados: no hace falta tocar esta primera parte.\nconst p = $(\"Validar parámetros\").first().json;\nconst resumenOro = $(\"InfluxDB: resumen oro\").first().json.data;           // CSV: una fila por serie\nconst alarmas = $input.all().map((i) => i.json).filter((a) => a.nivel);    // filas de MySQL\n\nconst USUARIO = `Periodo: de ${p.desde} a ${p.hasta} (UTC)${p.zona ? `, zona ${p.zona}` : \", todas las zonas\"}.\n\nEstadísticas por serie (a partir de medias de 15 minutos):\n${resumenOro}\n\nAlarmas del periodo (número de veces que cada serie entró en cada nivel):\n${alarmas.length ? JSON.stringify(alarmas, null, 2) : \"Ninguna\"}`;\n\n// ------------------------------------------------------------ A partir de aquí, vosotros\n\n// 1. ¿Quién es el LLM, para quién escribe, con qué secciones, qué unidades y qué longitud?\n//    ¿Qué tiene que hacer con lo que NO aparece en los datos?\nconst SISTEMA = \"\";\n\n// 2. El cuerpo, con el formato de vuestro proveedor: modelo, límite de tokens y mensajes.\nconst body = {};\n\nreturn [{ json: { body, SISTEMA, USUARIO } }];\n"
+      }
+    },
+    {
+      "id": "c7",
+      "name": "LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://escribe-aqui-la-url-del-llm",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "r6llm",
+          "name": "LLM (clave)"
+        }
+      }
+    },
+    {
+      "id": "c8",
+      "name": "Validar informe",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1620,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// PENDIENTE (equipo): sacad el informe de la respuesta y decidid cuándo no vale.\nconst p = $(\"Validar parámetros\").first().json;\nconst r = $json;   // respuesta del LLM, o el error si la llamada falló\n\n// La fila que se guarda en la tabla \"informes\". Tiene que llevar informe o error, nunca los dos.\nconst fila = {\n  desde: p.desde_sql,\n  hasta: p.hasta_sql,\n  zona: p.zona,\n  informe: null,\n  modelo: r.model ?? null,\n  tokens_entrada: null,\n  tokens_salida: null,\n  error: null,\n};\n\nif (r.error) {\n  fila.error = (\"La llamada falló: \" + (r.error.message ?? JSON.stringify(r.error))).slice(0, 500);\n} else {\n  // ---------------------------------------------------------- A partir de aquí, vosotros\n  // 1. ¿Dónde está el texto en la respuesta de vuestro proveedor? ¿Y los tokens?\n  // 2. ¿Qué hacéis si el texto está vacío? ¿Y si se ha cortado por el límite de tokens?\n  fila.error = \"Falta programar el nodo «Validar informe»\";\n}\n\nreturn [{ json: fila }];\n"
+      }
+    },
+    {
+      "id": "c9",
+      "name": "Guardar informe",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.4,
+      "position": [
+        1900,
+        0
+      ],
+      "parameters": {
+        "operation": "insert",
+        "table": {
+          "__rl": true,
+          "mode": "name",
+          "value": "informes"
+        },
+        "dataMode": "autoMapInputData",
+        "options": {}
+      },
+      "credentials": {
+        "mySql": {
+          "id": "r6mysql",
+          "name": "MySQL (n8n)"
+        }
+      }
+    },
+    {
+      "id": "d1",
+      "name": "Responder",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2120,
+        0
+      ],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $('Validar informe').first().json.error ? 'No hay informe. ' + $('Validar informe').first().json.error : 'Informe generado. Vuelve al cuadro de mandos y actualiza el panel.' }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "n1",
+      "name": "Nota 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "## 1. Los datos · ya está hecho\nEl enlace de Grafana llama al *webhook* con el periodo. Se validan los parámetros y se piden el resumen de la capa oro y las alarmas.\n\n**Solo hay que crear las credenciales**: una *Basic Auth* para el webhook, el token de solo lectura de InfluxDB y MySQL (`n8n`).",
+        "width": 1080,
+        "height": 220,
+        "color": 7
+      }
+    },
+    {
+      "id": "n2",
+      "name": "Nota 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1100,
+        -260
+      ],
+      "parameters": {
+        "content": "## 2. El LLM · os toca a vosotros\n1. **Preparar petición**: las instrucciones y el cuerpo.\n2. **LLM**: la URL y la clave que os dé el profesorado. La clave, en una credencial.\n3. **Validar informe**: sacar el texto y los tokens, y decidir cuándo no vale.",
+        "width": 700,
+        "height": 220,
+        "color": 3
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Nota 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        -260
+      ],
+      "parameters": {
+        "content": "## 3. Guardar y responder · ya está hecho\nSe guarda siempre una fila en `informes`: con el informe o con el error.\n\nFalta el panel de Grafana que lo muestra y el enlace que lo pide.",
+        "width": 520,
+        "height": 220,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validar parámetros",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar parámetros": {
+      "main": [
+        [
+          {
+            "node": "Consulta oro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consulta oro": {
+      "main": [
+        [
+          {
+            "node": "InfluxDB: resumen oro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "InfluxDB: resumen oro": {
+      "main": [
+        [
+          {
+            "node": "MySQL: resumen de alarmas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "MySQL: resumen de alarmas": {
+      "main": [
+        [
+          {
+            "node": "Preparar petición",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar petición": {
+      "main": [
+        [
+          {
+            "node": "LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM": {
+      "main": [
+        [
+          {
+            "node": "Validar informe",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Validar informe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar informe": {
+      "main": [
+        [
+          {
+            "node": "Guardar informe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardar informe": {
+      "main": [
+        [
+          {
+            "node": "Responder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

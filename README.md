@@ -12,13 +12,11 @@ Necesitas Docker Desktop (Windows y macOS) o Docker Engine con Compose (Linux), 
 git clone https://github.com/aitor-medrano/iabd-otitia.git
 cd iabd-otitia
 cp .env.example .env
-docker compose --profile v2 up -d
+docker compose up -d nodered
 docker compose ps
 ```
 
-> **Windows**: clona el repositorio dentro de WSL (por ejemplo, en `~/proyectos`), nunca en `/mnt/c/...`.
-
-En la sesión 1 basta con Node-RED y Mosquitto, que se descargan mucho antes: `docker compose up -d nodered`.
+Con esto arrancan Node-RED y Mosquitto, lo que hace falta en el reto 1. En los siguientes se usa el perfil que corresponda.
 
 | Servicio | Dirección | Credenciales de `.env.example` |
 | --- | --- | --- |
@@ -35,12 +33,18 @@ Entre contenedores se usa el nombre del servicio, no `localhost`: `mosquitto:188
 
 ## Perfiles
 
-| Perfil | Qué arranca |
-| --- | --- |
-| `lite` | Mosquitto, Node-RED, MySQL, n8n y Grafana |
-| `v2` | `lite` + InfluxDB 2 y Telegraf. **El habitual en clase** |
-| `v3` | `lite` + InfluxDB 3 Core y su Telegraf |
-| `full` | Todo, incluido WordPress |
+Cada perfil arranca los servicios que necesita un reto: `docker compose --profile lite up -d`.
+
+| Perfil | Qué arranca | Reto |
+| --- | --- | --- |
+| `lite` | Mosquitto, Node-RED y MySQL | 2 |
+| `v2` | `lite` + InfluxDB 2 y su Telegraf | 3 |
+| `v3` | `lite` + InfluxDB 3 Core y su Telegraf | 3 (ampliación) |
+| `n8n` | `lite` + InfluxDB 2 y n8n, sin Telegraf | 4 |
+| `grafana` | `v2` + n8n y Grafana | 5 y 6 |
+| `full` | Todo, incluidos InfluxDB 3 Core y WordPress | — |
+
+Cambiar de perfil no para lo que ya estaba en marcha. Al pasar de `v2` a `n8n` hay que parar Telegraf: `docker compose stop telegraf`.
 
 Se pueden combinar: `docker compose --profile v2 --profile v3 up -d`.
 
@@ -53,8 +57,8 @@ El laboratorio arranca sin tablas ni flujos: se crean a medida que se necesitan.
 | 2 | Tablas `lecturas` y `bronce_mqtt`: `sql/02-tablas.sql` |
 | 3 | Un *token* de solo escritura para Telegraf, en `INFLUX_TOKEN` |
 | 4 | Tabla `alarmas`: `sql/04-alarmas.sql` |
-| 5 | Usuario de Grafana: `sql/05-grafana.sql`. Un *token* de solo lectura, en `GRAFANA_INFLUX_TOKEN` |
-| 6 | Tabla `informes`: `sql/06-informes.sql` |
+| 5 | Usuario de Grafana: `sql/05-grafana.sql`. Un *token* de solo lectura, en `GRAFANA_INFLUX_TOKEN`. La historia de las colmenas: `historico.sh` |
+| 6 | Tabla `informes`: `sql/06-informes.sql`. El *workflow* empezado del informe: `n8n/workflows/06-informe-base.json` |
 
 Cada script se ejecuta como `root`, y se puede repetir sin perder datos:
 
@@ -62,7 +66,7 @@ Cada script se ejecuta como `root`, y se puede repetir sin perder datos:
 docker exec -it otitia-mysql sh -c 'mysql -u root -p < /sql/02-tablas.sql'
 ```
 
-Tras cambiar el `.env` hay que recrear los contenedores: `docker compose --profile v2 up -d`.
+Tras cambiar el `.env` hay que recrear los contenedores: `docker compose --profile v2 up -d`, con el perfil que estés usando.
 
 ## Estructura
 
@@ -79,7 +83,9 @@ influxdb/              Vuestras consultas y tareas de Flux
 grafana/provisioning/  Orígenes de datos ya configurados
 grafana/dashboards/    Vuestros cuadros de mando exportados (se cargan solos)
 incidentes.sh          Escenario de incidentes del reto 4
+historico.sh           Cuatro semanas de lecturas para el reto 5
 bitacora.md            Plantilla de la bitácora del equipo
+ficha-diseno.md        Plantilla de la ficha de diseño del reto 1
 ```
 
 ## Comandos habituales
@@ -87,7 +93,7 @@ bitacora.md            Plantilla de la bitácora del equipo
 ```bash
 docker compose logs -f telegraf        # logs de un servicio
 docker compose restart telegraf        # reiniciarlo, tras cambiar su configuración
-docker compose --profile v2 stop       # parar sin borrar nada
+docker compose --profile full stop     # parar sin borrar nada
 docker compose --profile full down     # eliminar los contenedores (los datos se conservan)
 ```
 

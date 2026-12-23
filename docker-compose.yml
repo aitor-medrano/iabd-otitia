@@ -5,11 +5,14 @@ name: otitia
 # ---------------------------------------------------------------------
 # Todos los servicios se abren en http://localhost:<puerto>.
 #
-# Perfiles:
-#   lite  → Mosquitto, Node-RED, MySQL, n8n y Grafana
-#   v2    → lite + InfluxDB 2 + Telegraf          (el habitual en clase)
-#   v3    → lite + InfluxDB 3 Core + Telegraf
-#   full  → todo, incluido WordPress
+# Perfiles, en el orden de los retos:
+#   lite     → Mosquitto, Node-RED y MySQL               (reto 2)
+#   v2       → lite + InfluxDB 2 + Telegraf              (reto 3)
+#   v3       → lite + InfluxDB 3 Core + Telegraf         (ampliación del reto 3)
+#   n8n      → lite + InfluxDB 2 + n8n, sin Telegraf     (reto 4)
+#   grafana  → v2 + n8n + Grafana                        (retos 5 y 6)
+#   full     → todo, incluidos InfluxDB 3 Core y WordPress
+# En el reto 1 basta con: docker compose up -d nodered
 #
 # Versiones: siempre fijas (nunca "latest") y revisadas cada trimestre.
 # Última revisión: diciembre de 2026
@@ -53,7 +56,7 @@ services:
     mem_limit: 128m
     restart: unless-stopped
     logging: *logs
-    profiles: [lite, v2, v3, full]
+    profiles: [lite, v2, v3, n8n, grafana, full]
 
   # La planta: simula los sensores. Empieza en las dos redes porque en la
   # sesión 2 escribe directamente en MySQL. En la sesión 6 se le quita "it".
@@ -72,7 +75,7 @@ services:
     mem_limit: 512m
     restart: unless-stopped
     logging: *logs
-    profiles: [lite, v2, v3, full]
+    profiles: [lite, v2, v3, n8n, grafana, full]
 
   # Ingesta: del bus MQTT a InfluxDB 2
   telegraf:
@@ -94,7 +97,7 @@ services:
     mem_limit: 256m
     restart: unless-stopped
     logging: *logs
-    profiles: [v2, full]
+    profiles: [v2, grafana, full]
 
   # Ingesta: del mismo bus a InfluxDB 3 Core
   telegraf-v3:
@@ -143,7 +146,7 @@ services:
     mem_limit: 1g
     restart: unless-stopped
     logging: *logs
-    profiles: [lite, v2, v3, full]
+    profiles: [n8n, grafana, full]
 
   # ---------------------------------------------- Solo en la red IT
 
@@ -176,7 +179,7 @@ services:
     mem_limit: 768m
     restart: unless-stopped
     logging: *logs
-    profiles: [lite, v2, v3, full]
+    profiles: [lite, v2, v3, n8n, grafana, full]
 
   influxdb:
     image: influxdb:2.9
@@ -204,7 +207,7 @@ services:
     mem_limit: 768m
     restart: unless-stopped
     logging: *logs
-    profiles: [v2, full]
+    profiles: [v2, n8n, grafana, full]
 
   influxdb3:
     image: influxdb:3.12-core
@@ -277,7 +280,7 @@ services:
     mem_limit: 512m
     restart: unless-stopped
     logging: *logs
-    profiles: [lite, v2, v3, full]
+    profiles: [grafana, full]
 
   wordpress:
     image: wordpress:7.1-php8.4-apache
